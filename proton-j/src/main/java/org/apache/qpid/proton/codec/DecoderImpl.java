@@ -40,6 +40,15 @@ import java.util.*;
 
 public class DecoderImpl implements ByteBufferDecoder
 {
+    private static final int UNKNOWN_DT_CONSTRUCTOR_CACHE_SIZE = 16;
+    private static final int DT_DESCRIPTOR_MAX_CACHED_SYMBOL_LENGTH = 64;
+
+    /**
+     * The default maximum depth the decoder will allow before triggering a {@link DecodeException}
+     * when the depth is increased during decode of complex types that can nest objects.
+     */
+    private static final int DEFAULT_MAX_DECODE_DEPTH = 32;
+
     private ReadableBuffer _buffer;
 
     private final CharsetDecoder _charsetDecoder = StandardCharsets.UTF_8.newDecoder();
@@ -51,13 +60,95 @@ public class DecoderImpl implements ByteBufferDecoder
     private final Map<Object, FastPathDescribedTypeConstructor<?>> _fastPathTypeConstructors =
         new HashMap<Object, FastPathDescribedTypeConstructor<?>>();
 
+    private Map<Object, UnknownDescribedTypeConstructor> _unknownDescribedTypeConstructors = new HashMap<>();
+
+    // Sealed non-breaking backport: upstream 0.35.0 defaults this to 0 (reject every non-empty
+    // zero-width-element array unless the caller opts in), which rejects legitimate arrays that
+    // pristine 0.31.0 both produced and decoded (e.g. all-true boolean[], all-zero int[], null[]).
+    // Default raised to 65535 (matching proton-j's other 16-bit caps: channelMax, transfers) so real
+    // uniform arrays still decode. The limit applies to each array, and also to the running total of
+    // zero-width elements across all arrays in one top-level decode (see _zeroWidthElementsDecoded),
+    // so stacked array headers cannot multiply it. The SASL pre-auth path and the TransportImpl
+    // AMQP frame decoder still pin this to 0.
+    private int _zeroWidthElementLimit = 65535;
+    private boolean _sasl;
+
+    private int _maxDecodeDepth = DEFAULT_MAX_DECODE_DEPTH;
+    private int _decodeDepth;
+
+    // Sealed non-breaking backport: the per-array zero-width element limit is kept at 65535 for
+    // compatibility with the uniform arrays 0.30.0 itself encodes, so the per-array check alone does
+    // not bound the work. This cumulative budget bounds the total zero-width elements allocated per
+    // top-level decode (reset whenever the decode depth returns to 0, or a new buffer is set), so a
+    // frame stacking many array headers with 0-width element constructors cannot amplify allocation.
+    private long _zeroWidthElementsDecoded;
+
     public DecoderImpl()
     {
+        this(false);
+    }
+
+    public DecoderImpl(boolean sasl)
+    {
+        _sasl = sasl;
     }
 
     DecoderImpl(final ByteBuffer buffer)
     {
+        this(buffer, false);
+    }
+
+    DecoderImpl(final ByteBuffer buffer, boolean sasl)
+    {
         _buffer = new ReadableBuffer.ByteBufferReader(buffer);
+    }
+
+    /**
+     * Returns the maximum decode depth allowed before error when decoding Maps, Lists,
+     * Arrays, and certain related DescribedTypes from an encoded payload.
+     *
+     * @return the maximum depth limit before error for Maps, Lists, Arrays and related DescribedTypes.
+     */
+    @Override
+    public int getMaxDecodeDepth() {
+        return _maxDecodeDepth;
+    }
+
+    /**
+     * Configures the maximum decode depth allowed before error when decoding Maps, Lists,
+     * Arrays, and certain related DescribedTypes from an encoded payload. Default is 32.
+     */
+    @Override
+    public void setMaxDecodeDepth(int maxDecodeDepth) {
+        this._maxDecodeDepth = maxDecodeDepth;
+    }
+
+    public void increaseDecodeDepth() {
+        if (++_decodeDepth > _maxDecodeDepth) {
+            --_decodeDepth; // Reset so the unwind goes back to zero
+            throw new DecodeException("The nesting of types in the object being decoded exceeded the configured limit: " + _maxDecodeDepth);
+        }
+    }
+
+    public void decreaseDecodeDepth() {
+        if(--_decodeDepth < 0) {
+            ++_decodeDepth; // Reset so the unwind goes back to zero
+            throw new IllegalStateException("Decode depth cannot go negative");
+        }
+
+        if (_decodeDepth == 0) {
+            // Top-level decode completed (or unwound), start a fresh zero-width element budget
+            _zeroWidthElementsDecoded = 0;
+        }
+    }
+
+    void consumeZeroWidthElementBudget(final int count) {
+        _zeroWidthElementsDecoded += count;
+        if (_zeroWidthElementsDecoded > _zeroWidthElementLimit) {
+            throw new DecodeException("Total 0-width array element count " + _zeroWidthElementsDecoded
+                    + " in the object being decoded is greater than the allowed 0-width-element limit for arrays ("
+                    + _zeroWidthElementLimit + ")");
+        }
     }
 
     public TypeConstructor<?> peekConstructor()
@@ -76,17 +167,28 @@ public class DecoderImpl implements ByteBufferDecoder
     @SuppressWarnings("rawtypes")
     public TypeConstructor readConstructor()
     {
-        return readConstructor(false);
+        return readConstructor(false, false);
     }
 
     @SuppressWarnings("rawtypes")
     public TypeConstructor readConstructor(boolean excludeFastPathConstructors)
     {
+        return readConstructor(excludeFastPathConstructors, false);
+    }
+
+    @SuppressWarnings("rawtypes")
+    private TypeConstructor readConstructor(boolean excludeFastPathConstructors, boolean decodingDescribedTypePrimitiveNestedEncoding)
+    {
         int code = ((int)readRawByte()) & 0xff;
         if(code == EncodingCodes.DESCRIBED_TYPE_INDICATOR)
         {
+            if(decodingDescribedTypePrimitiveNestedEncoding) {
+                throw new DecodeException("DescribedType value encoding cannot be another DescribedType, must be a primitive type");
+            }
+
             final byte encoding = _buffer.get(_buffer.position());
             final Object descriptor;
+            boolean cachable = true;
 
             if (EncodingCodes.SMALLULONG == encoding || EncodingCodes.ULONG == encoding)
             {
@@ -94,11 +196,22 @@ public class DecoderImpl implements ByteBufferDecoder
             }
             else if (EncodingCodes.SYM8 == encoding || EncodingCodes.SYM32 == encoding)
             {
-                descriptor = readSymbol();
+                final Symbol sym = readSymbol(null);
+                if (sym.length() > DT_DESCRIPTOR_MAX_CACHED_SYMBOL_LENGTH)
+                {
+                    cachable = false;
+                }
+                descriptor = sym;
             }
             else
             {
-                descriptor = readObject();
+                if (_sasl)
+                {
+                    throw new DecodeException("Unexpected described type descriptor encoding during SASL: " + EncodingCodes.toString(encoding));
+                }
+
+                descriptor = readReservedDescriptor();
+                cachable = false;
             }
 
             if (!excludeFastPathConstructors)
@@ -110,30 +223,38 @@ public class DecoderImpl implements ByteBufferDecoder
                 }
             }
 
-            TypeConstructor<?> nestedEncoding = readConstructor();
+            TypeConstructor<?> nestedEncoding = readConstructor(false, true);
             DescribedTypeConstructor<?> dtc = _dynamicTypeConstructors.get(descriptor);
             if(dtc == null)
             {
-                dtc = new DescribedTypeConstructor()
-                {
-                    public DescribedType newInstance(final Object described)
-                    {
-                        return new UnknownDescribedType(descriptor, described);
-                    }
-
-                    public Class<?> getTypeClass()
-                    {
-                        return UnknownDescribedType.class;
-                    }
-                };
-                register(descriptor, dtc);
+                dtc = handleUnknownDescribedType(descriptor, cachable);
             }
+
             return new DynamicTypeConstructor(dtc, nestedEncoding);
         }
         else
         {
             return _constructors[code];
         }
+    }
+
+    private UnknownDescribedTypeConstructor handleUnknownDescribedType(final Object descriptor, final boolean cacheAllowed) {
+        if (_sasl)
+        {
+            throw new DecodeException("Cannot decode unknown described types during SASL");
+        }
+
+        UnknownDescribedTypeConstructor udtc = cacheAllowed ? _unknownDescribedTypeConstructors.get(descriptor): null;
+
+        if (udtc == null)
+        {
+            udtc = new UnknownDescribedTypeConstructor(descriptor);
+            if (cacheAllowed && _unknownDescribedTypeConstructors.size() < UNKNOWN_DT_CONSTRUCTOR_CACHE_SIZE)
+            {
+                _unknownDescribedTypeConstructors.put(descriptor, udtc);
+            }
+        }
+        return udtc;
     }
 
     public void register(final Object descriptor, final FastPathDescribedTypeConstructor<?> btc)
@@ -221,22 +342,15 @@ public class DecoderImpl implements ByteBufferDecoder
 
     public byte readByte(final byte defaultVal)
     {
-        TypeConstructor constructor = readConstructor();
-        if(constructor instanceof ByteType.ByteEncoding)
-        {
-            return ((ByteType.ByteEncoding)constructor).readPrimitiveValue();
-        }
-        else
-        {
-            Object val = constructor.readValue();
-            if(val == null)
-            {
+        byte encodingCode = _buffer.get();
+
+        switch (encodingCode) {
+            case EncodingCodes.BYTE:
+                return readRawByte();
+            case EncodingCodes.NULL:
                 return defaultVal;
-            }
-            else
-            {
-                throw unexpectedType(val, Byte.class);
-            }
+            default:
+                throw new DecodeException("Expected Byte type but found encoding: " + EncodingCodes.toString(encodingCode));
         }
     }
 
@@ -262,23 +376,16 @@ public class DecoderImpl implements ByteBufferDecoder
 
     public short readShort(final short defaultVal)
     {
+        byte encodingCode = _buffer.get();
 
-        TypeConstructor constructor = readConstructor();
-        if(constructor instanceof ShortType.ShortEncoding)
+        switch (encodingCode)
         {
-            return ((ShortType.ShortEncoding)constructor).readPrimitiveValue();
-        }
-        else
-        {
-            Object val = constructor.readValue();
-            if(val == null)
-            {
+            case EncodingCodes.SHORT:
+                return readRawShort();
+            case EncodingCodes.NULL:
                 return defaultVal;
-            }
-            else
-            {
-                throw unexpectedType(val, Short.class);
-            }
+            default:
+                throw new DecodeException("Expected Short type but found encoding: " + EncodingCodes.toString(encodingCode));
         }
     }
 
@@ -306,23 +413,18 @@ public class DecoderImpl implements ByteBufferDecoder
 
     public int readInteger(final int defaultVal)
     {
+        byte encodingCode = _buffer.get();
 
-        TypeConstructor constructor = readConstructor();
-        if(constructor instanceof IntegerType.IntegerEncoding)
+        switch (encodingCode)
         {
-            return ((IntegerType.IntegerEncoding)constructor).readPrimitiveValue();
-        }
-        else
-        {
-            Object val = constructor.readValue();
-            if(val == null)
-            {
+            case EncodingCodes.SMALLINT:
+                return readRawByte();
+            case EncodingCodes.INT:
+                return readRawInt();
+            case EncodingCodes.NULL:
                 return defaultVal;
-            }
-            else
-            {
-                throw unexpectedType(val, Integer.class);
-            }
+            default:
+                throw new DecodeException("Expected Integer type but found encoding: " + EncodingCodes.toString(encodingCode));
         }
     }
 
@@ -350,23 +452,18 @@ public class DecoderImpl implements ByteBufferDecoder
 
     public long readLong(final long defaultVal)
     {
+        byte encodingCode = _buffer.get();
 
-        TypeConstructor constructor = readConstructor();
-        if(constructor instanceof LongType.LongEncoding)
+        switch (encodingCode)
         {
-            return ((LongType.LongEncoding)constructor).readPrimitiveValue();
-        }
-        else
-        {
-            Object val = constructor.readValue();
-            if(val == null)
-            {
+            case EncodingCodes.SMALLLONG:
+                return readRawByte();
+            case EncodingCodes.LONG:
+                return readRawLong();
+            case EncodingCodes.NULL:
                 return defaultVal;
-            }
-            else
-            {
-                throw unexpectedType(val, Long.class);
-            }
+            default:
+                throw new DecodeException("Expected Long type but found encoding: " + EncodingCodes.toString(encodingCode));
         }
     }
 
@@ -515,23 +612,16 @@ public class DecoderImpl implements ByteBufferDecoder
 
     public float readFloat(final float defaultVal)
     {
+        byte encodingCode = _buffer.get();
 
-        TypeConstructor constructor = readConstructor();
-        if(constructor instanceof FloatType.FloatEncoding)
+        switch (encodingCode)
         {
-            return ((FloatType.FloatEncoding)constructor).readPrimitiveValue();
-        }
-        else
-        {
-            Object val = constructor.readValue();
-            if(val == null)
-            {
+            case EncodingCodes.FLOAT:
+                return readRawFloat();
+            case EncodingCodes.NULL:
                 return defaultVal;
-            }
-            else
-            {
-                throw unexpectedType(val, Float.class);
-            }
+            default:
+                throw new DecodeException("Expected Float type but found encoding: " + EncodingCodes.toString(encodingCode));
         }
     }
 
@@ -557,23 +647,16 @@ public class DecoderImpl implements ByteBufferDecoder
 
     public double readDouble(final double defaultVal)
     {
+        byte encodingCode = _buffer.get();
 
-        TypeConstructor constructor = readConstructor();
-        if(constructor instanceof DoubleType.DoubleEncoding)
+        switch (encodingCode)
         {
-            return ((DoubleType.DoubleEncoding)constructor).readPrimitiveValue();
-        }
-        else
-        {
-            Object val = constructor.readValue();
-            if(val == null)
-            {
+            case EncodingCodes.DOUBLE:
+                return readRawDouble();
+            case EncodingCodes.NULL:
                 return defaultVal;
-            }
-            else
-            {
-                throw unexpectedType(val, Double.class);
-            }
+            default:
+                throw new DecodeException("Expected Double type but found encoding: " + EncodingCodes.toString(encodingCode));
         }
     }
 
@@ -751,7 +834,7 @@ public class DecoderImpl implements ByteBufferDecoder
         switch (encodingCode)
         {
             case EncodingCodes.LIST0:
-                return Collections.EMPTY_LIST;
+                return (List) _constructors[EncodingCodes.LIST0 & 0xff].readValue();
             case EncodingCodes.LIST8:
                 return (List) _constructors[EncodingCodes.LIST8 & 0xff].readValue();
             case EncodingCodes.LIST32:
@@ -951,6 +1034,11 @@ public class DecoderImpl implements ByteBufferDecoder
         return val == null ? defaultValue : val;
     }
 
+    protected Object readReservedDescriptor()
+    {
+        throw new DecodeException("Reserved non-ulong/non-symbol described-type descriptors not supported by this decoder");
+    }
+
     <V> void register(PrimitiveType<V> type)
     {
         Collection<? extends PrimitiveTypeEncoding<V>> encodings = type.getAllEncodings();
@@ -997,16 +1085,35 @@ public class DecoderImpl implements ByteBufferDecoder
         _buffer.get(data, offset, length);
     }
 
-    <V> V readRaw(TypeDecoder<V> decoder, int size)
+    <V> V readRaw(final TypeDecoder<V> decoder, final  int size)
     {
-        V decode = decoder.decode(this, _buffer.slice().limit(size));
-        _buffer.position(_buffer.position()+size);
+        return readRaw(decoder, size, "unspecified-type");
+    }
+
+    <V> V readRaw(final TypeDecoder<V> decoder, final int size, final String typeName)
+    {
+        ValidationSupport.validateLength(typeName, size, _buffer.remaining());
+
+        final int oldLimit = _buffer.limit();
+        final int newLimit = _buffer.position() + size;
+
+        final V decode;
+        try {
+            decode = decoder.decode(this, _buffer.limit(newLimit));
+            if (_buffer.position() != newLimit) {
+                throw new DecodeException(typeName + " decode unexpectedly left " + (newLimit - _buffer.position()) + " bytes from size indicated " + size);
+            }
+        } finally {
+            _buffer.limit(oldLimit);
+        }
+
         return decode;
     }
 
     public void setByteBuffer(final ByteBuffer buffer)
     {
         _buffer = new ReadableBuffer.ByteBufferReader(buffer);
+        _zeroWidthElementsDecoded = 0;
     }
 
     public ByteBuffer getByteBuffer()
@@ -1017,6 +1124,7 @@ public class DecoderImpl implements ByteBufferDecoder
     public void setBuffer(final ReadableBuffer buffer)
     {
         _buffer = buffer;
+        _zeroWidthElementsDecoded = 0;
     }
 
     public ReadableBuffer getBuffer()
@@ -1032,6 +1140,26 @@ public class DecoderImpl implements ByteBufferDecoder
     interface TypeDecoder<V>
     {
         V decode(DecoderImpl decoder, ReadableBuffer buf);
+    }
+
+    private static final class UnknownDescribedTypeConstructor implements DescribedTypeConstructor<Object> {
+        private final Object descriptor;
+
+        private UnknownDescribedTypeConstructor(Object descriptor) {
+            this.descriptor = descriptor;
+        }
+
+        @Override
+        public DescribedType newInstance(final Object described)
+        {
+            return new UnknownDescribedType(descriptor, described);
+        }
+
+        @Override
+        public Class<?> getTypeClass()
+        {
+            return UnknownDescribedType.class;
+        }
     }
 
     private static class UnknownDescribedType implements DescribedType
@@ -1072,5 +1200,15 @@ public class DecoderImpl implements ByteBufferDecoder
 
     public int getByteBufferRemaining() {
         return _buffer.remaining();
+    }
+
+    @Override
+    public int getZeroWidthArrayElementLimit() {
+        return _zeroWidthElementLimit;
+    }
+
+    @Override
+    public void setZeroWidthArrayElementLimit(int zeroWidthElementLimit) {
+        this._zeroWidthElementLimit = zeroWidthElementLimit;
     }
 }
