@@ -45,7 +45,7 @@
     <jacoco-plugin-version>0.7.9</jacoco-plugin-version>
 
     <!-- surefire forked jvm arguments -->
-    <argLine>-Xmx2g -enableassertions ${jacoco-config}</argLine>
+    <argLine>-Xmx2g -enableassertions -Djdk.security.allowNonCaAnchor=true -Djdk.tls.client.protocols=TLSv1.2 ${jacoco-config}</argLine>
   </properties>
 
   <dependencyManagement>

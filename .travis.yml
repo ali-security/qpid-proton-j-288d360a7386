@@ -1,4 +1,9 @@
 language: java
 sudo: false
+dist: xenial
 jdk:
   - openjdk8
+install: mvn install -DskipTests=true -Dmaven.javadoc.skip=true -Drat.skip=true -B -V
+script: mvn test -B -Drat.skip=true
+after_script:
+  - python3 -B .github/seal-skip-report.py
